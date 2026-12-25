@@ -1,15 +1,20 @@
 import { Hono } from 'hono'
+import auth from './auth.js'
 
 export { MatchRoom } from './MatchRoom.js'
+export { AuthStore } from './AuthStore.js'
 
 const app = new Hono()
 
-// Health check API
+// Health check
 app.get('/api/health', (c) => {
   return c.json({
     status: 'ok'
   })
 })
+
+// Authentication routes
+app.route('/api/auth', auth)
 
 // Get all matches
 app.get('/api/matches', async (c) => {
