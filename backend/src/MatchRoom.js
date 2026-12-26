@@ -140,7 +140,12 @@ export class MatchRoom extends DurableObject {
       },
     })
     return new Response(stream, {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        // An active room can still serve the previous version after a Worker rollout.
+        ...(this.env.WORKER_VERSION?.id && { 'X-Match-Room-Version': this.env.WORKER_VERSION.id }),
+      },
     })
   }
   latest() {

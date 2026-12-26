@@ -144,11 +144,12 @@ test('old delivery rows survive adding the alarm marker with commentary intact',
 })
 
 test('HTTP replay streams a fixed ordered range while more balls arrive, including empty ranges', async (t) => {
-  const { room } = fixture(t)
+  const { room } = fixture(t, { WORKER_VERSION: { id: 'room-version' } })
   for (let i = 0; i < 810; i++) room.manual('1')
   const get = (since) => room.fetch(new Request('https://example.org/api/matches/demo/balls' + since))
   const response = await get('?since=22')
   assert.equal(response.headers.get('Cache-Control'), 'no-store')
+  assert.equal(response.headers.get('X-Match-Room-Version'), 'room-version')
   room.manual('4')
   const { balls } = await response.json()
   assert.equal(balls.length, 788)
