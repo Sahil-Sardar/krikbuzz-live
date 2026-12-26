@@ -1,8 +1,12 @@
 import { DurableObject } from 'cloudflare:workers'
 import { score, newGame, nextPick, draw, events, BUCKETS, points, rate, overs, currentBowler } from './cricket.js'
-import { basicLine, phrase, validPhrase, moderate, answer } from './analysis.js'
+import { moderate, answer } from './analysis.js'
+import { cachedLines, commentary, phrase } from './commentary.js'
 
 const period = 2750
+// About every second delivery with viewers. Reserve writes and AI for fan activity.
+const freshInterval = 5400
+const poolSize = 3
 const reject = (status, error) => ({ status, error })
 function resultFor(points, cancelled = false) {
   if (cancelled) return { status: 'cancelled', points: 0 }
@@ -15,8 +19,9 @@ export class MatchRoom extends DurableObject {
     this.sql = ctx.storage.sql
     this.peers = new Set()
     this.templates = new Map()
+    this.rotation = new Map()
     this.pending = new Map()
-    this.retryAfter = new Map()
+    this.retries = new Map()
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY NOT NULL, team_a TEXT NOT NULL, team_b TEXT NOT NULL);
       INSERT OR IGNORE INTO matches VALUES ('demo','India','Australia');
@@ -42,6 +47,7 @@ export class MatchRoom extends DurableObject {
     const recent = this.rows('SELECT delivery,alarm_ms FROM deliveries ORDER BY seq DESC LIMIT 120')
     this.lastAlarm = recent[0]?.alarm_ms ?? null
     const saved = recent.map((r) => JSON.parse(r.delivery))
+    this.nextFresh = saved.length ? saved[0].at + freshInterval : 0
     this.seq = saved[0]?.seq || 0
     this.match = newGame(saved[0]?.game || 1)
     this.feed = saved.filter((b) => b.game === this.match.game).reverse()
@@ -58,7 +64,9 @@ export class MatchRoom extends DurableObject {
       })
     }
     for (const r of this.rows('SELECT * FROM phrases')) {
-      if (validPhrase(r.kind, r.content)) this.templates.set(r.kind, r.content)
+      // Older rooms stored one unquoted string per outcome.
+      const checked = cachedLines(r.kind, r.content).slice(0, poolSize)
+      if (checked.length) this.templates.set(r.kind, checked)
     }
     this.messages = this.rows(
       'SELECT id,name,body AS text,sent AS at FROM messages ORDER BY id DESC LIMIT 40',
@@ -176,8 +184,10 @@ export class MatchRoom extends DurableObject {
     // Advance the live cursor only after both the ball and its awards are durable.
     const next = structuredClone(this.match)
     const b = score(next, this.seq + 1, kind, Date.now())
-    const line = this.env.AI && this.templates.get(kind)
-    b.commentary = line ? b.batter + ' · ' + line : basicLine(b)
+    const lines = this.templates.get(kind) || []
+    const variant = this.rotation.get(kind) || 0
+    const line = this.env.AI ? lines[variant] : undefined
+    b.commentary = commentary(b, line)
     b.source = line ? 'cached' : 'data'
     this.ctx.storage.transactionSync(() => {
       if (b.settled) this.#settleOver(b, next.finished || next.innings !== b.innings)
@@ -194,13 +204,17 @@ export class MatchRoom extends DurableObject {
     this.feed.push(b)
     if (b.settled) this.leaders = this.board()
     this.broadcast({ ...b, state: this.snapshot() })
-    // Cached lines are already final at INSERT. Only cold misses need a later update.
-    if (this.env.AI && !line && (this.retryAfter.get(kind) || 0) <= Date.now()) {
+    // Coalesce cold misses. A warm ball already has a safe line, so only
+    // its own fresh generation can change it. Never wait before broadcasting.
+    if (line) this.rotation.set(kind, (variant + 1) % lines.length)
+    if (this.env.AI && (this.retries.get(kind)?.at || 0) <= b.at) {
       const waiting = this.pending.get(kind)
-      if (waiting) waiting.push(b)
-      else {
+      const refresh = b.at >= this.nextFresh && (this.peers.size || lines.length < poolSize)
+      if (waiting && !line) waiting.push(b)
+      else if (!waiting && (!line || refresh)) {
+        this.nextFresh = b.at + freshInterval
         this.pending.set(kind, [b])
-        this.ctx.waitUntil(this.enrich(kind))
+        this.ctx.waitUntil(this.enrich(kind, lines.length === poolSize ? variant : lines.length))
       }
     }
     return b
@@ -227,21 +241,30 @@ export class MatchRoom extends DurableObject {
       )
     }
   }
-  async enrich(kind) {
+  async enrich(kind, variant) {
+    let success = false
     try {
-      const line = await phrase(this.env.AI, kind, this.retryAfter.has(kind))
+      const line = await phrase(this.env.AI, kind, variant)
       if (!line) return
+      const pool = this.templates.get(kind) || []
+      const add = pool.length < poolSize && !pool.includes(line)
+      const lines = add ? [...pool, line] : pool
       const updates = this.pending.get(kind).map((b, i) => ({
-        ...b, commentary: b.batter + ' · ' + line, source: i ? 'cached' : 'ai',
+        ...b, commentary: commentary(b, line), source: i ? 'cached' : 'ai',
       }))
       this.ctx.storage.transactionSync(() => {
-        this.sql.exec('INSERT OR REPLACE INTO phrases VALUES (?,?)', kind, line)
+        if (add) this.sql.exec(
+          'INSERT INTO phrases VALUES (?,?) ON CONFLICT(kind) DO UPDATE SET content=excluded.content',
+          kind, JSON.stringify(lines),
+        )
         for (const b of updates) {
           this.sql.exec('UPDATE deliveries SET delivery=? WHERE seq=?', JSON.stringify(b), b.seq)
         }
       })
-      this.templates.set(kind, line)
-      this.retryAfter.delete(kind)
+      this.templates.set(kind, lines)
+      if (add) this.rotation.set(kind, 0)
+      success = true
+      this.retries.delete(kind)
       for (const b of updates) {
         const saved = this.feed.find((item) => item.seq === b.seq)
         if (saved) Object.assign(saved, b)
@@ -251,9 +274,13 @@ export class MatchRoom extends DurableObject {
       console.error('Could not save commentary', error.name)
     } finally {
       this.pending.delete(kind)
-      // A failed or invalid generation keeps the truthful event text. Bound retries
-      // to one per outcome per ten minutes, independent of the number of viewers.
-      if (!this.templates.has(kind)) this.retryAfter.set(kind, Date.now() + 600000)
+      // Failed refreshes never displace a cached line or rewrite old deliveries.
+      if (!success) {
+        // Retry only on a future matching ball. Back off during a sustained outage.
+        const failures = (this.retries.get(kind)?.failures || 0) + 1
+        const delay = failures === 1 ? 15000 : failures === 2 ? 60000 : 600000
+        this.retries.set(kind, { failures, at: Date.now() + delay })
+      }
     }
   }
   predict(user, body) {
@@ -326,7 +353,7 @@ export class MatchRoom extends DurableObject {
   async ask(question) {
     const seq = this.seq
     return {
-      answer: await answer(this.env.AI, question, structuredClone(this.match), this.last),
+      answer: await answer(this.env.AI, question, structuredClone(this.match), this.last, this.feed),
       seq,
     }
   }
