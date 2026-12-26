@@ -20,7 +20,7 @@ test('cold commentary is non-blocking, coalesced and durable, warm balls need on
   for (const [i, source] of ['ai', 'cached'].entries()) {
     const b = restored.feed[i]
     assert.equal(b.source, source)
-    assert.equal(b.commentary, b.batter + ' · A single!')
+    assert.equal(b.commentary, b.bowler + ' to ' + b.batter + ' · A single!')
     assert.equal(packets[i + 2].commentary, b.commentary)
     assert.equal(packets[i + 2].source, source)
   }

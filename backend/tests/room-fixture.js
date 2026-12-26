@@ -12,8 +12,10 @@ const hooks = registerHooks({
     }
   },
 })
-const { MatchRoom } = await import('../src/MatchRoom.js')
+const { MatchRoom, AuthStore, default: worker } = await import('../src/index.js')
 hooks.deregister()
+
+export { AuthStore, worker }
 
 export function fixture(t, env = {}) {
   const db = new DatabaseSync(':memory:')
