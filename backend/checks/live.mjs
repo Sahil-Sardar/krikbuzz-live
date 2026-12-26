@@ -1,6 +1,9 @@
 // Starts no services. Run against local Wrangler only, using disposable fan data.
+// Add --stagger after the viewer count to space connections 215 ms apart.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
+import { deliveryMetrics, now, record, summary } from './socket-metrics.mjs'
 const port = Number(process.env.KRIKBUZZ_TEST_PORT || 8787)
 assert.ok(Number.isInteger(port) && port > 0 && port <= 65535)
 const base = 'http://127.0.0.1:' + port
@@ -11,6 +14,18 @@ assert.ok(
   'Choose 2 to 50 local viewers',
 )
 const openSockets = new Set()
+const fans = []
+const count = 20
+const stagger = process.argv.includes('--stagger')
+const loop = monitorEventLoopDelay({ resolution: 10 })
+let startSeq
+let socketFailure
+function reportLoop(phase) {
+  console.log(phase, 'event-loop delay (ms, 10 ms sampling)', {
+    p95: loop.percentile(95) / 1e6, max: loop.max / 1e6,
+  })
+  loop.reset()
+}
 async function api(path, body, token, status = 200) {
   const response = await fetch(base + path, {
     method: body ? 'POST' : 'GET',
@@ -26,26 +41,34 @@ async function api(path, body, token, status = 200) {
 }
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function until(test, timeout = 14000) {
-  const start = Date.now()
+  const start = now()
   while (!test()) {
-    if (Date.now() - start > timeout) throw Error('Timeout: ' + test.toString())
+    if (socketFailure) throw socketFailure
+    if (now() - start > timeout) throw Error('Timeout: ' + test.toString())
     await wait(20)
   }
 }
 function connect(since) {
+  const started = now()
   const ws = new WebSocket(
     base.replace('http', 'ws') + '/ws?matchId=demo' + (since == null ? '' : '&since=' + since),
   )
   openSockets.add(ws)
-  const log = { ws, balls: [], messages: [], chatLatency: [] }
+  const log = { ws, started, construction: now() - started, balls: [], messages: [], chatLatency: [] }
+  ws.onopen = () => { log.handshake = now() - started }
   ws.onmessage = (e) => {
-    const p = JSON.parse(e.data)
-    if (p.type === 'ball') log.balls.push({ ...p, received: Date.now() })
-    if (p.type === 'snapshot') log.snapshot = p
-    if (p.type === 'chat') {
-      log.messages.push(p.message)
-      log.chatLatency.push(Date.now() - p.message.at)
+    const received = now()
+    try {
+      record(log, e.data, received)
+    } catch (error) {
+      socketFailure ??= error
     }
+    log.maxHandler = Math.max(log.maxHandler || 0, now() - received)
+  }
+  ws.onerror = (e) => { socketFailure ??= new Error('WebSocket error: ' + e.message) }
+  ws.onclose = (e) => {
+    if (openSockets.has(ws)) socketFailure ??= new Error('Unexpected WebSocket close ' + e.code)
+    openSockets.delete(ws)
   }
   return log
 }
@@ -78,14 +101,23 @@ try {
   })
   assert.equal(malformed.status, 400)
   console.log('OK: health, match, signup, login, fan-only signup, admin denial, cursor check')
-  const fans = Array.from({ length: customers }, () => connect())
+  loop.enable()
+  await wait(20)
+  for (let i = 0; i < customers; i++) {
+    if (stagger && i) await wait(215)
+    if (socketFailure) throw socketFailure
+    fans.push(connect())
+  }
   await until(() => fans.every((f) => f.snapshot))
-  const startSeq = Math.max(...fans.map((f) => f.snapshot.state.seq))
+  // A fan connected early can already be ahead of the last snapshot.
+  startSeq = Math.max(...fans.map((f) => f.balls.at(-1)?.seq ?? f.snapshot.state.seq))
+  reportLoop('Setup')
   // Keep the entire measured cohort online while a separate viewer reconnects.
   const away = connect()
   await until(() => away.snapshot)
   const last = away.snapshot.state.seq
-  away.ws.close()
+  openSockets.delete(away.ws)
+  away.ws.close(1000)
   let next
   for (let attempt = 0; attempt < 2; attempt++) {
     next = (await api('/api/matches')).matches[0].next
@@ -121,6 +153,11 @@ try {
   const offline = await api(root + '/balls?since=' + last)
   const replay = connect(last)
   await until(() => replay.snapshot && replay.balls.some((b) => b.seq > replay.snapshot.state.seq))
+  assert.deepEqual(
+    replay.balls.filter((b) => b.replay).map((b) => b.seq),
+    Array.from({ length: replay.snapshot.state.seq - last }, (_, i) => last + 1 + i),
+  )
+  assert.equal(replay.balls.find((b) => !b.replay).seq, replay.snapshot.state.seq + 1)
   assert.deepEqual(replay.snapshot.messages.filter((m) => m.name === name), accepted)
   assert.ok(!replay.messages.some((m) => m.name === name))
   for (const set of [offline.balls, replay.balls]) {
@@ -162,22 +199,41 @@ try {
     assert.deepEqual(restored.snapshot.state.leaders.find((l) => l.id === user.id), leader)
   }
   console.log('OK: prediction settlement, leaderboard and replayed result.')
-  const count = 20
   await until(() => fans.every((f) => f.balls.at(-1)?.seq >= startSeq + count), 80000)
-  const elapsed = []
   const expected = Array.from({ length: count }, (_, i) => startSeq + i + 1)
   for (const fan of fans) {
     assert.equal(fan.ws.readyState, WebSocket.OPEN)
+    fan.balls.forEach((b, i) => {
+      assert.equal(b.replay, false)
+      assert.equal(b.seq, fan.snapshot.state.seq + i + 1)
+    })
     const delivered = fan.balls.filter((b) => b.seq > startSeq && b.seq <= startSeq + count)
     assert.deepEqual(delivered.map((b) => b.seq), expected)
-    elapsed.push(...delivered.map((b) => b.received - b.at))
   }
-  const sample = fans[0].balls.filter((b) => b.seq > startSeq).slice(0, count)
+  const sample = fans[0].balls
   const intervals = sample.slice(1).map((b, i) => b.at - sample[i].at)
-  console.log('OK:', customers, 'clients x', count, 'ordered deliveries. Worst local latency:',
-    Math.max(...elapsed), 'ms. Longest delivery interval:', Math.max(...intervals), 'ms.')
-  assert.ok(Math.max(...elapsed) < 1000)
+  console.log('OK:', customers, 'clients x', count, 'ordered deliveries. Longest delivery interval:',
+    Math.max(...intervals), 'ms.')
+  assert.ok(Math.max(...intervals) <= 3000)
+  assert.equal(deliveryMetrics(fans, startSeq, count).slow.length, 0, 'Live delivery reached 1000 ms')
+  if (socketFailure) throw socketFailure
   console.log('All checks passed.')
 } finally {
-  for (const s of openSockets) s.close()
+  loop.disable()
+  for (const s of openSockets) s.close(1000)
+  openSockets.clear()
+  if (fans.length) {
+    reportLoop(startSeq == null ? 'Setup' : 'Connected')
+    console.log('Socket timings (ms)', {
+      construction: summary(fans.map((f) => f.construction)),
+      handshake: summary(fans.filter((f) => f.handshake != null).map((f) => f.handshake)),
+      snapshot: summary(fans.filter((f) => f.ready).map((f) => f.ready - f.started)),
+      maxHandler: summary(fans.map((f) => f.maxHandler ?? 0)),
+    })
+    console.log('Payload bytes', {
+      snapshot: summary(fans.filter((f) => f.ready).map((f) => f.snapshotBytes)),
+      ball: summary(fans.flatMap((f) => f.balls.map((b) => b.bytes))),
+    })
+    console.log('Live delivery latency (ms)', JSON.stringify(deliveryMetrics(fans, startSeq, count)))
+  }
 }
