@@ -324,20 +324,40 @@ function liveResult(pick, feed) {
   return pick
 }
 
-function Prediction({ s, session, open, feed, connection }) {
+function sameOver(a, b) {
+  return a.game === b.game && a.innings === b.innings && a.overNumber === b.overNumber
+}
+
+function Prediction({ s, session, open, settlements, connection }) {
   const [mine, store] = useState(null)
   const [loadError, setLoadError] = useState('')
   const [revision, refresh] = useState(0)
   const token = session?.token
+  const uid = session?.user.id
+  const tabChannel = useRef(null)
   const { game, innings, over } = s.next
-  const settledSeq = feed.findLast((b) => b.settled)?.seq
+  useEffect(() => {
+    if (!uid || !window.BroadcastChannel) return
+    const channel = new BroadcastChannel('krik-picks-' + uid)
+    tabChannel.current = channel
+    channel.onmessage = () => refresh((n) => n + 1)
+    return () => {
+      tabChannel.current = null
+      channel.close()
+    }
+  }, [uid])
   useEffect(() => {
     if (!token) return
     let active = true
     api(match + '/predictions?previous=1', null, token)
       .then(({ picks }) => {
         if (!active) return
-        store(picks)
+        // A POST can finish while a reconnect or another tab's GET is in flight.
+        store((rows) => [
+          ...picks,
+          ...(rows || []).filter((p) => !picks.some((r) => sameOver(p, r))),
+        ].sort((a, b) => a.game - b.game || a.innings - b.innings || a.overNumber - b.overNumber)
+          .slice(-21)) // Two ten-over games and the first pick for the next game.
         setLoadError('')
       })
       .catch((e) => {
@@ -346,22 +366,18 @@ function Prediction({ s, session, open, feed, connection }) {
     return () => {
       active = false
     }
-  }, [token, connection, s.game, settledSeq, revision])
+  }, [token, connection, revision])
 
   function sync(accepted) {
-    if (accepted) {
-      store((rows) => {
-        const exists = rows?.some(
-          (p) => p.game === accepted.game && p.innings === accepted.innings &&
-            p.overNumber === accepted.overNumber,
-        )
-        if (exists) return rows
-        return [...(rows || []), accepted]
-      })
-    }
-    refresh((n) => n + 1)
+    if (!accepted) return refresh((n) => n + 1)
+    store((rows) => {
+      if (rows?.some((p) => sameOver(p, accepted))) return rows
+      return [...(rows || []).filter((p) => p.game >= s.game - 1), accepted]
+    })
+    // Invalidate only. Other tabs must authenticate to read their own picks.
+    tabChannel.current?.postMessage('changed')
   }
-  const picks = (mine || []).map((p) => liveResult(p, feed))
+  const picks = (mine || []).map((p) => liveResult(p, settlements))
   const saved = picks.find((p) => p.game === game && p.innings === innings && p.overNumber === over)
   const current = picks.filter((p) => p.game === s.game)
   const leader = s.leaders.find((row) => row.id === session?.user.id)
@@ -655,7 +671,7 @@ function Dialog({ mode, open, session, save }) {
   )
 }
 export default function App() {
-  const { state: s, feed, messages, status, connection } = useLive()
+  const { state: s, feed, messages, status, connection, settlements } = useLive()
   const [page, change] = useState(0)
   const [modal, open] = useState(null)
   const [session, setSession] = useState(null)
@@ -719,7 +735,7 @@ export default function App() {
               key={session?.user.id || 'guest'}
               s={s}
               session={session}
-              feed={feed}
+              settlements={settlements}
               connection={connection}
               open={(v = 'login') => open(v)}
             />

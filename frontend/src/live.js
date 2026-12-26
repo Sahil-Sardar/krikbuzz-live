@@ -77,7 +77,14 @@ export function useLive() {
         if (p.type === 'snapshot') {
           cursor = p.state.seq
           delay = 500
-          set({ ...p, status: 'Live', connection: ++connection })
+          const generation = ++connection
+          set((v) => ({
+            ...p, status: 'Live', connection: generation,
+            settlements: [
+              ...(v.settlements || []).filter((b) => b.game === p.state.game - 1),
+              ...p.feed.filter((b) => b.settled),
+            ],
+          }))
         } else if (p.type === 'ball') {
           if (cursor != null && p.seq <= cursor) return
           if (cursor != null && p.seq !== cursor + 1) {
@@ -91,6 +98,10 @@ export function useLive() {
             ...v,
             state,
             feed: v.state?.game === p.game ? [...v.feed, event] : [event],
+            // Keep awards for the previous game when the commentary feed rolls over.
+            settlements: p.settled
+              ? [...v.settlements.filter((b) => b.game >= p.game - 1), event]
+              : v.settlements,
           }))
         } else if (p.type === 'chat') {
           set((v) => {
@@ -101,7 +112,7 @@ export function useLive() {
           set((v) => ({
             ...v,
             feed: v.feed.map((b) =>
-              b.seq === p.seq ? { ...b, source: 'ai', commentary: p.commentary } : b,
+              b.seq === p.seq ? { ...b, source: p.source || 'ai', commentary: p.commentary } : b,
             ),
           }))
         }
