@@ -21,6 +21,7 @@ export function useLive() {
       retry,
       watchdog,
       cursor = null,
+      connection = 0,
       delay = 500
     function check() {
       clearTimeout(watchdog)
@@ -40,7 +41,7 @@ export function useLive() {
         if (p.type === 'snapshot') {
           cursor = p.state.seq
           delay = 500
-          set({ ...p, status: 'Live' })
+          set({ ...p, status: 'Live', connection: ++connection })
         } else if (p.type === 'ball') {
           if (cursor != null && p.seq <= cursor) return
           if (cursor != null && p.seq !== cursor + 1) {

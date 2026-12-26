@@ -86,7 +86,7 @@ app.post(base + '/predictions', requireAuth, async (c) =>
   result(c, await room(c).predict(c.get('user'), await json(c))),
 )
 app.get(base + '/predictions', requireAuth, async (c) =>
-  c.json({ picks: await room(c).myPicks(c.get('user').id) }),
+  c.json({ picks: await room(c).myPicks(c.get('user').id, c.req.query('previous') === '1') }),
 )
 app.get(base + '/leaderboard', async (c) => c.json({ leaderboard: await room(c).boardNow() }))
 for (const [path, field, limit] of [

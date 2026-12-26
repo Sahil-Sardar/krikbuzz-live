@@ -4,6 +4,11 @@ import { basicLine, phrase, approved, answer } from './analysis.js'
 
 const period = 2750
 const reject = (status, error) => ({ status, error })
+function resultFor(points, cancelled = false) {
+  if (cancelled) return { status: 'cancelled', points: 0 }
+  if (points == null) return { status: 'pending', points: null }
+  return { status: points === 10 ? 'correct' : points === 3 ? 'adjacent' : 'incorrect', points }
+}
 export class MatchRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env)
@@ -19,7 +24,8 @@ export class MatchRoom extends DurableObject {
       CREATE TABLE IF NOT EXISTS balls(match_id TEXT NOT NULL REFERENCES matches(id),
         seq INTEGER NOT NULL CHECK(seq>0), delivery TEXT NOT NULL, PRIMARY KEY(match_id,seq));
       CREATE TABLE IF NOT EXISTS picks(game INTEGER, innings INTEGER, over_no INTEGER, uid TEXT,
-        name TEXT, bucket TEXT, points INTEGER, PRIMARY KEY(game,innings,over_no,uid));
+        name TEXT, bucket TEXT, points INTEGER, cancelled INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(game,innings,over_no,uid));
       CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, name TEXT, body TEXT, sent INTEGER);
       CREATE TABLE IF NOT EXISTS phrases(kind TEXT PRIMARY KEY, content TEXT);
     `)
@@ -35,6 +41,17 @@ export class MatchRoom extends DurableObject {
     this.match = newGame(saved[0]?.game || 1)
     this.feed = saved.filter((b) => b.game === this.match.game).reverse()
     for (const b of this.feed) score(this.match, b.seq, b.kind, b.at)
+    // Older rooms left unstarted overs pending when an innings ended early.
+    if (!this.rows('PRAGMA table_info(picks)').some((column) => column.name === 'cancelled')) {
+      ctx.storage.transactionSync(() => {
+        this.sql.exec('ALTER TABLE picks ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0')
+        this.sql.exec(
+          `UPDATE picks SET cancelled=1, points=0 WHERE points IS NULL AND
+           (game < ? OR (game=? AND innings < ?))`,
+          this.match.game, this.match.game, this.match.finished ? 3 : this.match.innings,
+        )
+      })
+    }
     for (const r of this.rows('SELECT * FROM phrases')) this.templates.set(r.kind, r.content)
     this.messages = this.rows(
       'SELECT id,name,body AS text,sent AS at FROM messages ORDER BY id DESC LIMIT 40',
@@ -53,7 +70,7 @@ export class MatchRoom extends DurableObject {
   board() {
     return this.rows(
       `SELECT uid AS id, name, SUM(points) AS points, COUNT(points) AS played
-      FROM picks WHERE game=? AND points IS NOT NULL GROUP BY uid,name
+      FROM picks WHERE game=? AND points IS NOT NULL AND cancelled=0 GROUP BY uid,name
       ORDER BY points DESC,played DESC,uid LIMIT 50`,
       this.match.game,
     )
@@ -107,33 +124,24 @@ export class MatchRoom extends DurableObject {
     return this.deliver(kind || draw(this.last))
   }
   deliver(kind) {
-    const previousGame = this.match.game
-    const b = score(this.match, ++this.seq, kind, Date.now())
-    if (previousGame !== b.game) {
-      this.feed = []
-      this.leaders = []
-    }
+    // Advance the live cursor only after both the ball and its awards are durable.
+    const next = structuredClone(this.match)
+    const b = score(next, this.seq + 1, kind, Date.now())
     const line = this.env.AI && this.templates.get(kind)
     b.commentary = line ? b.batter + ' · ' + line : basicLine(b)
     b.source = line ? 'cached' : 'data'
-    this.sql.exec('INSERT INTO deliveries VALUES (?,?)', b.seq, JSON.stringify(b))
-    this.feed.push(b)
-    if (b.settled) {
-      const args = [b.game, b.innings, b.over]
-      const winners = this.rows(
-        'SELECT * FROM picks WHERE game=? AND innings=? AND over_no=?',
-        ...args,
-      )
-      for (const pick of winners) {
-        this.sql.exec(
-          'UPDATE picks SET points=? WHERE game=? AND innings=? AND over_no=? AND uid=?',
-          points(pick.bucket, b.overRuns),
-          ...args,
-          pick.uid,
-        )
-      }
-      this.leaders = this.board()
+    this.ctx.storage.transactionSync(() => {
+      if (b.settled) this.#settleOver(b, next.finished || next.innings !== b.innings)
+      this.sql.exec('INSERT INTO deliveries VALUES (?,?)', b.seq, JSON.stringify(b))
+    })
+    if (this.match.game !== b.game) {
+      this.feed = []
+      this.leaders = []
     }
+    this.match = next
+    this.seq = b.seq
+    this.feed.push(b)
+    if (b.settled) this.leaders = this.board()
     this.broadcast({ ...b, state: this.snapshot() })
     // While fans are connected, generate a line for every delivery in the background.
     // With no audience, reuse approved AI phrases for identical outcomes to save quota.
@@ -142,6 +150,28 @@ export class MatchRoom extends DurableObject {
       this.ctx.waitUntil(this.enrich(b))
     }
     return b
+  }
+  #settleOver(b, inningsEnded) {
+    // A started over scores its actual total, even if a chase or all-out ends it early.
+    // Publish only the three possible results, never the fans' individual picks.
+    b.awards = {}
+    for (const bucket of BUCKETS) {
+      const award = resultFor(points(bucket, b.overRuns))
+      b.awards[bucket] = award
+      this.sql.exec(
+        `UPDATE picks SET points=? WHERE game=? AND innings=? AND over_no=?
+         AND bucket=? AND points IS NULL`,
+        award.points, b.game, b.innings, b.over, bucket,
+      )
+    }
+    if (inningsEnded) {
+      b.cancelledLaterOvers = true
+      this.sql.exec(
+        `UPDATE picks SET cancelled=1, points=0 WHERE game=? AND innings=?
+         AND over_no>? AND points IS NULL`,
+        b.game, b.innings, b.over,
+      )
+    }
   }
   async enrich(b) {
     const line = await phrase(this.env.AI, b.kind)
@@ -175,14 +205,15 @@ export class MatchRoom extends DurableObject {
       body.bucket,
     )
     if (!rows.length) return reject(409, 'Your prediction is already locked.')
-    return { ...target, bucket: body.bucket }
+    return { ...target, bucket: body.bucket, ...resultFor(null) }
   }
-  myPicks(uid) {
+  myPicks(uid, previous = false) {
     return this.rows(
-      'SELECT game,innings,over_no AS overNumber,bucket,points FROM picks WHERE game>=? AND uid=? ORDER BY game,innings,over_no',
-      this.match.game,
+      `SELECT game,innings,over_no AS overNumber,bucket,points,cancelled FROM picks
+       WHERE game>=? AND uid=? ORDER BY game,innings,over_no`,
+      this.match.game - (previous ? 1 : 0),
       uid,
-    )
+    ).map(({ cancelled, ...pick }) => ({ ...pick, ...resultFor(pick.points, cancelled) }))
   }
   async chat(user, text) {
     const now = Date.now()

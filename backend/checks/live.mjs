@@ -1,7 +1,9 @@
 // Starts no services. Run against local Wrangler only, using disposable fan data.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-const base = 'http://127.0.0.1:8787'
+const port = Number(process.env.KRIKBUZZ_TEST_PORT || 8787)
+assert.ok(Number.isInteger(port) && port > 0 && port <= 65535)
+const base = 'http://127.0.0.1:' + port
 const root = '/api/matches/demo'
 const customers = Number(process.argv[2] || 2)
 assert.ok(
@@ -90,7 +92,9 @@ try {
   for (let attempt = 0; attempt < 2; attempt++) {
     next = (await api('/api/matches')).matches[0].next
     try {
-      await api(root + '/predictions', { ...next, bucket: '6-10' }, token)
+      const saved = await api(root + '/predictions', { ...next, bucket: '6-10' }, token)
+      assert.equal(saved.status, 'pending')
+      assert.equal(saved.points, null)
       break
     } catch (e) {
       if (attempt || !e.message.includes('closed')) throw e
@@ -121,7 +125,37 @@ try {
     replay.balls.slice(0, offline.balls.length).map((b) => b.kind),
     offline.balls.map((b) => b.kind),
   )
-  console.log('OK: HTTP catch-up, WebSocket replay, next live ball. All checks passed.')
+  console.log('OK: HTTP catch-up, WebSocket replay, next live ball.')
+
+  // A first-ball extra can extend an over. Allow two full overs including extras.
+  const endsPick = (b) => b.game === next.game && b.innings === next.innings &&
+    b.settled && (b.over === next.over || (b.cancelledLaterOvers && b.over < next.over))
+  await until(() => second.balls.some(endsPick), 80000)
+  const end = second.balls.find(endsPick)
+  const cancelled = end.over !== next.over
+  const exact = end.overRuns >= 6 && end.overRuns <= 10
+  const status = cancelled ? 'cancelled' : exact ? 'correct' : 'adjacent'
+  const points = cancelled ? 0 : exact ? 10 : 3
+  const leader = end.state.leaders.find((row) => row.id === user.id)
+  if (cancelled) assert.equal(leader, undefined)
+  else {
+    assert.deepEqual(end.awards['6-10'], { status, points })
+    assert.equal(leader.points, points)
+    assert.equal(leader.played, 1)
+  }
+  const restored = connect(end.seq - 1)
+  await until(() => restored.snapshot)
+  assert.equal(restored.balls[0].seq, end.seq)
+  assert.deepEqual(restored.balls[0].awards, end.awards)
+  const { picks } = await api(root + '/predictions?previous=1', null, token)
+  const pick = picks.find((p) => p.game === next.game && p.innings === next.innings &&
+    p.overNumber === next.over)
+  assert.equal(pick.status, status)
+  assert.equal(pick.points, points)
+  if (restored.snapshot.state.game === next.game) {
+    assert.deepEqual(restored.snapshot.state.leaders.find((l) => l.id === user.id), leader)
+  }
+  console.log('OK: prediction settlement, leaderboard and replayed result. All checks passed.')
 } finally {
   for (const s of openSockets) s.close()
 }

@@ -246,46 +246,130 @@ function Board({ s, uid }) {
     </section>
   )
 }
-function Prediction({ s, session, open }) {
+function PickForm({ s, session, open, saved, loading, sync }) {
   const [pick, choose] = useState('')
-  const [mine, store] = useState([])
   const [busy, wait] = useState(false)
   const [error, fail] = useState('')
   const { game, innings, over } = s.next
-  const token = session?.token
-  const saved = mine.find((x) => x.game === game && x.innings === innings && x.overNumber === over)
-  const prev = mine.filter((x) => x.points != null).at(-1)
-  useEffect(() => {
-    let active = true
-    choose('')
-    fail('')
-    store([])
-    if (token)
-      api(match + '/predictions', null, token)
-        .then((r) => {
-          if (active) store(r.picks)
-        })
-        .catch((e) => {
-          if (active) fail(e.message)
-        })
-    return () => {
-      active = false
-    }
-  }, [game, innings, over, token])
   async function enter() {
     if (!session) return open()
     if (!pick) return fail('Choose a run range first.')
     wait(true)
     fail('')
     try {
-      const r = await api(match + '/predictions', { ...s.next, bucket: pick }, token)
-      store((prev) => [...prev, { ...r, overNumber: r.over }])
+      const r = await api(match + '/predictions', { ...s.next, bucket: pick }, session.token)
+      sync({ ...r, overNumber: r.over })
     } catch (e) {
       fail(e.message)
+      sync() // Another tab may already have locked this over.
     } finally {
       wait(false)
     }
   }
+  return (
+    <>
+      <p>
+        How many runs will <b>{innings === 1 ? 'India' : 'Australia'}</b> score in{' '}
+        <b>over {over}</b>
+        {game !== s.game ? ' of the next match' : ''}?
+      </p>
+      <div className="options">
+        {['0-5', '6-10', '11+'].map((x) => (
+          <button
+            key={x}
+            aria-pressed={(saved?.bucket || pick) === x}
+            disabled={!!saved || busy || loading}
+            onClick={() => {
+              choose(x)
+              fail('')
+            }}
+          >
+            {x.replace('-', '–')}
+          </button>
+        ))}
+      </div>
+      <button className="primary full" onClick={enter} disabled={busy || !!saved || loading}>
+        {saved ? (
+          <>
+            <Icon name="lock" size={16} />
+            Prediction locked
+          </>
+        ) : busy ? (
+          'Saving…'
+        ) : loading ? (
+          'Loading picks…'
+        ) : session ? (
+          'Lock prediction'
+        ) : (
+          'Sign in to predict'
+        )}
+        {!saved && <Icon name="arrow" size={16} />}
+      </button>
+      {error && <p role="alert">{error}</p>}
+    </>
+  )
+}
+
+// A live ball carries the same awards the server wrote to SQLite. Apply only
+// to pending picks, so the board and personal results change in one render.
+function liveResult(pick, feed) {
+  if (pick.status !== 'pending') return pick
+  for (const b of feed) {
+    if (!b.settled || b.game !== pick.game || b.innings !== pick.innings) continue
+    if (b.over === pick.overNumber && b.awards) return { ...pick, ...b.awards[pick.bucket] }
+    if (b.cancelledLaterOvers && b.over < pick.overNumber) {
+      return { ...pick, status: 'cancelled', points: 0 }
+    }
+  }
+  return pick
+}
+
+function Prediction({ s, session, open, feed, connection }) {
+  const [mine, store] = useState(null)
+  const [loadError, setLoadError] = useState('')
+  const [revision, refresh] = useState(0)
+  const token = session?.token
+  const { game, innings, over } = s.next
+  const settledSeq = feed.findLast((b) => b.settled)?.seq
+  useEffect(() => {
+    if (!token) return
+    let active = true
+    api(match + '/predictions?previous=1', null, token)
+      .then(({ picks }) => {
+        if (!active) return
+        store(picks)
+        setLoadError('')
+      })
+      .catch((e) => {
+        if (active) setLoadError(e.message)
+      })
+    return () => {
+      active = false
+    }
+  }, [token, connection, s.game, settledSeq, revision])
+
+  function sync(accepted) {
+    if (accepted) {
+      store((rows) => {
+        const exists = rows?.some(
+          (p) => p.game === accepted.game && p.innings === accepted.innings &&
+            p.overNumber === accepted.overNumber,
+        )
+        if (exists) return rows
+        return [...(rows || []), accepted]
+      })
+    }
+    refresh((n) => n + 1)
+  }
+  const picks = (mine || []).map((p) => liveResult(p, feed))
+  const saved = picks.find((p) => p.game === game && p.innings === innings && p.overNumber === over)
+  const current = picks.filter((p) => p.game === s.game)
+  const leader = s.leaders.find((row) => row.id === session?.user.id)
+  const total = leader?.points ?? current.reduce((sum, p) => sum + (p.points ?? 0), 0)
+  // Keep the last result visible when the demo immediately starts a new game.
+  const previous = picks.filter((p) => p.game === s.game - 1 && p.status !== 'pending').slice(-2)
+  const recent = [...previous, ...picks.filter((p) => p.game >= s.game)].reverse()
+
   return (
     <section className="box prediction">
       <div className="title">
@@ -297,47 +381,42 @@ function Prediction({ s, session, open }) {
           <Icon name="help" />
         </button>
       </div>
-      <p>
-        How many runs will <b>{innings === 1 ? 'India' : 'Australia'}</b> score in{' '}
-        <b>over {over}</b>
-        {game !== s.game ? ' of the next match' : ''}?
-      </p>
-      <div className="options">
-        {['0-5', '6-10', '11+'].map((x) => (
-          <button
-            key={x}
-            aria-pressed={(saved?.bucket || pick) === x}
-            disabled={!!saved || busy}
-            onClick={() => {
-              choose(x)
-              fail('')
-            }}
-          >
-            {x.replace('-', '–')}
-          </button>
-        ))}
-      </div>
-      <button className="primary full" onClick={enter} disabled={busy || !!saved}>
-        {saved ? (
-          <>
-            <Icon name="lock" size={16} />
-            Prediction locked
-          </>
-        ) : busy ? (
-          'Saving…'
-        ) : session ? (
-          'Lock prediction'
-        ) : (
-          'Sign in to predict'
-        )}
-        {!saved && <Icon name="arrow" size={16} />}
-      </button>
-      {error && <p role="alert">{error}</p>}
-      <small>
-        {prev
-          ? 'Last pick · ' + prev.points + ' pts'
-          : 'Exact range +10 pts   ·   Adjacent range +3 pts'}
-      </small>
+      <PickForm
+        key={[game, innings, over].join('-')}
+        s={s}
+        session={session}
+        open={open}
+        saved={saved}
+        loading={!!token && !mine && !loadError}
+        sync={sync}
+      />
+      {loadError && (
+        <p role="alert">{loadError} <button onClick={() => sync()}>Retry</button></p>
+      )}
+      {recent.length ? (
+        <div className="picks" aria-live="polite">
+          <div className="pick-total">
+            <b>Your picks</b>
+            <span>Match #{s.game} · {total} pts</span>
+          </div>
+          <ul>
+            {recent.map((p) => (
+              <li key={[p.game, p.innings, p.overNumber].join('-')}>
+                <span>
+                  {p.game !== s.game && '#' + p.game + ' · '}
+                  {p.innings === 1 ? 'IND' : 'AUS'} Ov {p.overNumber} · {p.bucket.replace('-', '–')}
+                </span>
+                <strong className={p.status}>
+                  {p.status[0].toUpperCase() + p.status.slice(1)}
+                  {p.points != null && ' · ' + p.points + ' pts'}
+                </strong>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <small>Exact range +10 pts   ·   Adjacent range +3 pts</small>
+      )}
     </section>
   )
 }
@@ -503,12 +582,16 @@ function Dialog({ mode, open, session, save }) {
         <>
           <h2 id="dialog-title">How predictions work</h2>
           <p>
-            Pick the next over’s total before its first delivery. Each fan gets one pick. Extras
-            count too.
+            Each fan gets one pick per over. The first delivery locks that over, even a wide or
+            no-ball. Extras count towards the total.
           </p>
           <p>
             Earn 10 points for the correct range, 3 for a neighbouring range and 0 otherwise. Points
             reset with each new match.
+          </p>
+          <p>
+            If an innings ends mid-over, we score the runs actually made. If the over never
+            starts, the pick is cancelled for 0 points and excluded from overs played.
           </p>
         </>
       ) : session ? (
@@ -572,7 +655,7 @@ function Dialog({ mode, open, session, save }) {
   )
 }
 export default function App() {
-  const { state: s, feed, messages, status } = useLive()
+  const { state: s, feed, messages, status, connection } = useLive()
   const [page, change] = useState(0)
   const [modal, open] = useState(null)
   const [session, setSession] = useState(null)
@@ -632,7 +715,14 @@ export default function App() {
             )}
           </div>
           <aside>
-            <Prediction s={s} session={session} open={(v = 'login') => open(v)} />
+            <Prediction
+              key={session?.user.id || 'guest'}
+              s={s}
+              session={session}
+              feed={feed}
+              connection={connection}
+              open={(v = 'login') => open(v)}
+            />
             <Room s={s} messages={messages} session={session} open={() => open('login')} />
           </aside>
         </main>

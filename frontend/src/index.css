@@ -485,6 +485,57 @@ button.primary:not(:disabled):hover,
   white-space: pre-wrap;
   font-size: 12px;
 }
+.picks {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.pick-total,
+.picks li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.pick-total {
+  color: #192c4b;
+  margin-bottom: 4px;
+}
+.picks ul {
+  max-height: 132px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.picks li {
+  padding: 5px 0;
+}
+.picks strong {
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 12px;
+  background: #eff2f7;
+  color: #47566c;
+}
+.picks .pending {
+  background: #edf3ff;
+  color: #174cd7;
+}
+.picks .correct {
+  background: #e9f6f2;
+  color: #037957;
+}
+.picks .adjacent {
+  background: #fff5db;
+  color: #8f5400;
+}
+.picks .incorrect {
+  background: #ffedf1;
+  color: #ab203c;
+}
 .roomnav {
   border-bottom: 1px solid var(--line);
   padding: 0 18px;
