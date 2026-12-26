@@ -101,7 +101,7 @@ for (const [path, field, limit] of [
       c,
       path === 'ask'
         ? await room(c).ask(raw.trim())
-        : await room(c).chat(c.get('user'), raw.trim()),
+        : await room(c).chat(c.get('user'), raw),
     )
   }
   if (path === 'chat') app.post(base + '/' + path, requireAuth, handler)

@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 import { score, newGame, nextPick, draw, events, BUCKETS, points, rate, overs, currentBowler } from './cricket.js'
-import { basicLine, phrase, approved, answer } from './analysis.js'
+import { basicLine, phrase, moderate, answer } from './analysis.js'
 
 const period = 2750
 const reject = (status, error) => ({ status, error })
@@ -14,7 +14,6 @@ export class MatchRoom extends DurableObject {
     super(ctx, env)
     this.sql = ctx.storage.sql
     this.peers = new Set()
-    this.recent = new Map()
     this.templates = new Map()
     this.pending = new Map()
     this.sql.exec(`
@@ -27,6 +26,7 @@ export class MatchRoom extends DurableObject {
         name TEXT, bucket TEXT, points INTEGER, cancelled INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(game,innings,over_no,uid));
       CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, name TEXT, body TEXT, sent INTEGER);
+      CREATE TABLE IF NOT EXISTS chat_limits(uid TEXT PRIMARY KEY, attempts TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS phrases(kind TEXT PRIMARY KEY, content TEXT);
     `)
     // Preserve any data from the original local demo. MatchRoom already scopes storage to one match.
@@ -215,13 +215,32 @@ export class MatchRoom extends DurableObject {
       uid,
     ).map(({ cancelled, ...pick }) => ({ ...pick, ...resultFor(pick.points, cancelled) }))
   }
-  async chat(user, text) {
-    const now = Date.now()
-    for (const [key, times] of this.recent) if (times.at(-1) <= now - 10000) this.recent.delete(key)
-    const times = (this.recent.get(user.id) || []).filter((t) => t > now - 10000)
-    if (times.length >= 5) return reject(429, 'Maximum 5 messages in 10 seconds.')
-    this.recent.set(user.id, [...times, now])
-    if (!(await approved(this.env.AI, text)))
+  #reserveChat(uid, now) {
+    // The room is the sole writer. No await between reading and reserving a slot.
+    const [row] = this.rows('SELECT attempts FROM chat_limits WHERE uid=?', uid)
+    const times = row ? JSON.parse(row.attempts).filter((at) => at > now - 10000) : []
+    if (times.length >= 5) return false
+    times.push(now)
+    this.sql.exec(
+      `INSERT INTO chat_limits(uid,attempts) VALUES (?,?)
+       ON CONFLICT(uid) DO UPDATE SET attempts=excluded.attempts`,
+      uid, JSON.stringify(times),
+    )
+    return true
+  }
+  async chat(user, raw) {
+    if (!user?.id) return reject(401, 'Authentication required')
+    if (typeof raw !== 'string' || raw.length > 240 || !raw.isWellFormed() ||
+        /[\p{Cc}\p{Bidi_Control}]/u.test(raw) || !/[^\s\p{Cf}\p{M}]/u.test(raw)) {
+      return reject(400, 'Enter 1–240 visible characters.')
+    }
+    const text = raw.trim()
+    if (!this.#reserveChat(user.id, Date.now()))
+      return reject(429, 'Maximum 5 messages in 10 seconds.')
+    const verdict = await moderate(this.env.AI, text)
+    if (verdict === 'unavailable')
+      return reject(422, 'Chat moderation is temporarily unavailable. Try again later.')
+    if (verdict !== 'safe')
       return reject(422, 'Message blocked by moderation. Try another message.')
     const [msg] = this.rows(
       'INSERT INTO messages(name,body,sent) VALUES (?,?,?) RETURNING id,name,body AS text,sent AS at',

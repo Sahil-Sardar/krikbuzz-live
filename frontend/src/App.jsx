@@ -543,9 +543,9 @@ function Room({ messages, open, session, s }) {
         </button>
       </form>
       <small>
-        {s.ai
-          ? 'AI lines labelled · data fallback available'
-          : 'Local mode · rule-based replies & moderation'}
+        {ask
+          ? (s.ai ? 'Match data · Workers AI for supported questions' : 'Local mode · rule-based replies')
+          : (s.ai ? 'Moderation · Local rules and Workers AI' : 'Local moderation · Rules only')}
       </small>
     </section>
   )
