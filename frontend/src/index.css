@@ -265,6 +265,33 @@ aside {
 .summary b {
   color: #fff;
 }
+.on-field {
+  display: grid;
+  grid-template-columns: 1fr 1fr 0.78fr;
+  background: #142751;
+  padding: 13px 30px;
+  gap: 12px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.on-field > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: start;
+  column-gap: 7px;
+}
+.on-field small {
+  width: 100%;
+  margin-bottom: 2px;
+  color: #bacef5;
+}
+.on-field > div:first-child small,
+.on-field strong span {
+  color: #72ebc1;
+}
+.on-field > div > span {
+  white-space: nowrap;
+}
 .over {
   border-top: 1px solid #ffffff19;
   background: #101d40;
@@ -662,6 +689,10 @@ p[role='alert'] {
   margin: 9px 18px;
 }
 @media (max-width: 960px) {
+  .on-field {
+    padding: 12px 16px;
+    font-size: 13px;
+  }
   .grid {
     gap: 16px;
     grid-template-columns: minmax(0, 1.6fr) minmax(307px, 1fr);
@@ -837,6 +868,13 @@ p[role='alert'] {
   }
 }
 @media (max-width: 530px) {
+  .on-field {
+    gap: 6px;
+    padding: 12px 14px;
+  }
+  .on-field > div > span {
+    width: 100%;
+  }
   .hero:after {
     background: linear-gradient(90deg, #101b3de8, #101b3dbb 57%, #101b3d44 95%);
   }

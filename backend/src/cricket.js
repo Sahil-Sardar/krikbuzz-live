@@ -59,6 +59,16 @@ export function points(pick, total) {
 }
 export const overs = (legal) => Math.floor(legal / 6) + '.' + (legal % 6)
 export const rate = (side) => (side.legal ? ((6 * side.runs) / side.legal).toFixed(2) : '0.00')
+// Use the fielding XI in reverse order. Deriving the index from legal balls
+// also restores the rotation when replaying deliveries saved before bowling.
+export function currentBowler(state) {
+  if (state.finished) return null
+  const batting = state.sides[state.innings - 1]
+  const fielding = state.sides[2 - state.innings]
+  const overIndex = Math.floor(batting.legal / 6)
+  return fielding.players.at(-1 - overIndex).name
+}
+
 export const events = ['0', '1', '2', '3', '4', '6', 'W', 'Wd', 'Nb']
 const bag = [
   '0',
@@ -109,6 +119,7 @@ export function score(state, seq, kind, at) {
   const inn = state.innings
   const side = state.sides[inn - 1]
   const batter = side.players[side.strike]
+  const bowler = currentBowler(state)
   const over = Math.floor(side.legal / 6) + 1
   const ballNo = (side.legal % 6) + 1
   const legal = kind !== 'Wd' && kind !== 'Nb'
@@ -148,6 +159,7 @@ export function score(state, seq, kind, at) {
     legal,
     wicket,
     batter: batter.name,
+    bowler,
     at,
     total: side.runs,
     wickets: side.wickets,

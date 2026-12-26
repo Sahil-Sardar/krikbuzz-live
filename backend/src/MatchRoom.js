@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
-import { score, newGame, nextPick, draw, events, BUCKETS, points, rate, overs } from './cricket.js'
+import { score, newGame, nextPick, draw, events, BUCKETS, points, rate, overs, currentBowler } from './cricket.js'
 import { basicLine, phrase, approved, answer } from './analysis.js'
 
 const period = 2750
@@ -65,6 +65,7 @@ export class MatchRoom extends DurableObject {
       team_b: 'Australia',
       seq: this.seq,
       ...this.match,
+      currentBowler: currentBowler(this.match),
       sides: this.match.sides.map((s) => ({ ...s, overs: overs(s.legal), runRate: rate(s) })),
       next: nextPick(this.match, this.last),
       leaders: this.leaders,

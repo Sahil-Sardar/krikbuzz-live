@@ -63,6 +63,26 @@ function Score({ state: s, feed, status }) {
           </div>
         </div>
       </div>
+      {!s.finished && (
+        <div className="on-field">
+          {[batting.strike, batting.other].map((index, i) => {
+            const player = batting.players[index]
+            return (
+              <div key={player.name}>
+                <small>{i === 0 ? 'On strike' : 'Non-striker'}</small>
+                <strong>{player.name}{i === 0 && <span aria-hidden="true"> *</span>}</strong>
+                <span aria-label={player.runs + ' runs off ' + player.balls + ' balls'}>
+                  {player.runs} ({player.balls})
+                </span>
+              </div>
+            )
+          })}
+          <div>
+            <small>Bowler</small>
+            <strong>{s.currentBowler || '—'}</strong>
+          </div>
+        </div>
+      )}
       <div className="over">
         <strong>Over {overNumber}</strong>
         <div className="balls">
@@ -111,7 +131,7 @@ function Commentary({ feed }) {
             </div>
             <Dot kind={b.kind} />
             <div className="delivery">
-              <strong>{b.batter}</strong>{' '}
+              <strong>{b.bowler ? b.bowler + ' to ' : ''}{b.batter}</strong>{' '}
               {b.source !== 'data' && (
                 <span className="ai">{b.source === 'cached' ? 'AI · cached' : 'AI'}</span>
               )}
