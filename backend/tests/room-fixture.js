@@ -18,6 +18,8 @@ hooks.deregister()
 export function fixture(t, env = {}) {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
+  let alarm = 1
+  const tasks = []
   const storage = {
     sql: {
       exec(sql, ...args) {
@@ -26,7 +28,8 @@ export function fixture(t, env = {}) {
         return { toArray: () => rows.map((row) => ({ ...row })) }
       },
     },
-    getAlarm: async () => 1,
+    getAlarm: async () => alarm,
+    setAlarm: async (at) => { alarm = at },
     transactionSync(fn) {
       db.exec('BEGIN')
       try {
@@ -38,6 +41,9 @@ export function fixture(t, env = {}) {
       }
     },
   }
-  const restart = () => new MatchRoom({ storage, blockConcurrencyWhile: (fn) => fn() }, env)
-  return { db, restart, room: restart() }
+  const restart = () => new MatchRoom({
+    storage, blockConcurrencyWhile: (fn) => fn(), waitUntil: (task) => tasks.push(task),
+  }, env)
+  const flush = () => Promise.all(tasks.splice(0))
+  return { db, restart, room: restart(), storage, flush }
 }

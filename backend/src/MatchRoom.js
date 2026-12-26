@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 import { score, newGame, nextPick, draw, events, BUCKETS, points, rate, overs, currentBowler } from './cricket.js'
-import { basicLine, phrase, moderate, answer } from './analysis.js'
+import { basicLine, phrase, validPhrase, moderate, answer } from './analysis.js'
 
 const period = 2750
 const reject = (status, error) => ({ status, error })
@@ -16,10 +16,11 @@ export class MatchRoom extends DurableObject {
     this.peers = new Set()
     this.templates = new Map()
     this.pending = new Map()
+    this.retryAfter = new Map()
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY NOT NULL, team_a TEXT NOT NULL, team_b TEXT NOT NULL);
       INSERT OR IGNORE INTO matches VALUES ('demo','India','Australia');
-      CREATE TABLE IF NOT EXISTS deliveries(seq INTEGER PRIMARY KEY CHECK(seq>0), delivery TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS deliveries(seq INTEGER PRIMARY KEY CHECK(seq>0), delivery TEXT NOT NULL, alarm_ms INTEGER);
       CREATE TABLE IF NOT EXISTS balls(match_id TEXT NOT NULL REFERENCES matches(id),
         seq INTEGER NOT NULL CHECK(seq>0), delivery TEXT NOT NULL, PRIMARY KEY(match_id,seq));
       CREATE TABLE IF NOT EXISTS picks(game INTEGER, innings INTEGER, over_no INTEGER, uid TEXT,
@@ -29,14 +30,18 @@ export class MatchRoom extends DurableObject {
       CREATE TABLE IF NOT EXISTS chat_limits(uid TEXT PRIMARY KEY, attempts TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS phrases(kind TEXT PRIMARY KEY, content TEXT);
     `)
+    // Store the last committed timer alongside the delivery, without an extra row or index.
+    if (!this.rows('PRAGMA table_info(deliveries)').some((c) => c.name === 'alarm_ms')) {
+      this.sql.exec('ALTER TABLE deliveries ADD COLUMN alarm_ms INTEGER')
+    }
     // Preserve any data from the original local demo. MatchRoom already scopes storage to one match.
     if (!this.rows('SELECT 1 FROM deliveries LIMIT 1').length) {
-      this.sql.exec("INSERT INTO deliveries SELECT seq,delivery FROM balls WHERE match_id='demo'")
+      this.sql.exec("INSERT INTO deliveries(seq,delivery) SELECT seq,delivery FROM balls WHERE match_id='demo'")
     }
     // A five-over innings has at most 60 events, because extras never occur consecutively.
-    const saved = this.rows('SELECT delivery FROM deliveries ORDER BY seq DESC LIMIT 120').map(
-      (r) => JSON.parse(r.delivery),
-    )
+    const recent = this.rows('SELECT delivery,alarm_ms FROM deliveries ORDER BY seq DESC LIMIT 120')
+    this.lastAlarm = recent[0]?.alarm_ms ?? null
+    const saved = recent.map((r) => JSON.parse(r.delivery))
     this.seq = saved[0]?.seq || 0
     this.match = newGame(saved[0]?.game || 1)
     this.feed = saved.filter((b) => b.game === this.match.game).reverse()
@@ -52,14 +57,14 @@ export class MatchRoom extends DurableObject {
         )
       })
     }
-    for (const r of this.rows('SELECT * FROM phrases')) this.templates.set(r.kind, r.content)
+    for (const r of this.rows('SELECT * FROM phrases')) {
+      if (validPhrase(r.kind, r.content)) this.templates.set(r.kind, r.content)
+    }
     this.messages = this.rows(
       'SELECT id,name,body AS text,sent AS at FROM messages ORDER BY id DESC LIMIT 40',
     ).reverse()
     this.leaders = this.board()
-    this.ctx.blockConcurrencyWhile(async () => {
-      if ((await ctx.storage.getAlarm()) === null) await ctx.storage.setAlarm(Date.now() + period)
-    })
+    this.ctx.blockConcurrencyWhile(() => this.ensureRunning())
   }
   rows(statement, ...args) {
     return this.sql.exec(statement, ...args).toArray()
@@ -95,24 +100,68 @@ export class MatchRoom extends DurableObject {
   boardNow() {
     return this.leaders
   }
-  history(since, until, limit) {
+  #page(since, until, limit) {
     return this.rows(
-      'SELECT delivery FROM deliveries WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?',
+      'SELECT seq,delivery FROM deliveries WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?',
       since,
       until,
       limit,
-    ).map((r) => JSON.parse(r.delivery))
+    )
+  }
+  history(since, until, limit) {
+    return this.#page(since, until, limit).map((r) => JSON.parse(r.delivery))
+  }
+  #streamHistory(cursor) {
+    // One DO fetch regardless of range. Pull bounded pages of already serialized
+    // JSON as the client consumes the response, stopping at the initial sequence.
+    const until = this.seq
+    const encoder = new TextEncoder()
+    let prefix = '{"balls":['
+    const stream = new ReadableStream({
+      pull: (controller) => {
+        const page = cursor < until ? this.#page(cursor, until, 256) : []
+        if (cursor < until && !page.length) throw Error('Missing delivery')
+        for (const row of page) {
+          if (row.seq !== ++cursor) throw Error('Missing delivery')
+        }
+        const end = cursor >= until
+        const data = page.map((r) => r.delivery).join(',')
+        controller.enqueue(encoder.encode(prefix + data + (end ? ']}' : '')))
+        if (end) controller.close()
+        prefix = ','
+      },
+    })
+    return new Response(stream, {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    })
   }
   latest() {
     return this.seq
   }
   async ensureRunning() {
-    if ((await this.ctx.storage.getAlarm()) === null)
-      await this.ctx.storage.setAlarm(Date.now() + period)
+    if ((await this.ctx.storage.getAlarm()) !== null) return
+    // A late repair should resume immediately, without generating a burst of backdated balls.
+    const now = Date.now()
+    const due = Math.min(this.last?.at ?? now, now) + period
+    await this.ctx.storage.setAlarm(Math.max(now, due))
   }
-  alarm() {
-    this.ctx.storage.setAlarm(Date.now() + period)
-    this.deliver(draw(this.last))
+  async alarm({ scheduledTime = Date.now() } = {}) {
+    // Cloudflare can redeliver the same alarm after a restart or a failed setAlarm.
+    if (this.lastAlarm != null && scheduledTime <= this.lastAlarm) return this.ensureRunning()
+    const next = Date.now() + period
+    try {
+      this.deliver(draw(this.last), scheduledTime)
+    } catch (error) {
+      console.error('Demo delivery failed', error.name)
+      // Allow one quick recovery for a transient write failure, then resume normal cadence.
+      if (this.lastAlarm !== scheduledTime && !this.recovering) {
+        this.recovering = true
+        return this.ctx.storage.setAlarm(Date.now() + 150)
+      }
+    }
+    this.recovering = false
+    // Let scheduling errors propagate for platform retry. The cron repairs a missing alarm.
+    await this.ctx.storage.setAlarm(next)
   }
   manual(kind) {
     if (
@@ -123,7 +172,7 @@ export class MatchRoom extends DurableObject {
     }
     return this.deliver(kind || draw(this.last))
   }
-  deliver(kind) {
+  deliver(kind, alarmTime = this.lastAlarm) {
     // Advance the live cursor only after both the ball and its awards are durable.
     const next = structuredClone(this.match)
     const b = score(next, this.seq + 1, kind, Date.now())
@@ -132,7 +181,8 @@ export class MatchRoom extends DurableObject {
     b.source = line ? 'cached' : 'data'
     this.ctx.storage.transactionSync(() => {
       if (b.settled) this.#settleOver(b, next.finished || next.innings !== b.innings)
-      this.sql.exec('INSERT INTO deliveries VALUES (?,?)', b.seq, JSON.stringify(b))
+      this.sql.exec('INSERT INTO deliveries(seq,delivery,alarm_ms) VALUES (?,?,?)',
+        b.seq, JSON.stringify(b), alarmTime)
     })
     if (this.match.game !== b.game) {
       this.feed = []
@@ -140,14 +190,18 @@ export class MatchRoom extends DurableObject {
     }
     this.match = next
     this.seq = b.seq
+    this.lastAlarm = alarmTime
     this.feed.push(b)
     if (b.settled) this.leaders = this.board()
     this.broadcast({ ...b, state: this.snapshot() })
-    // While fans are connected, generate a line for every delivery in the background.
-    // With no audience, reuse approved AI phrases for identical outcomes to save quota.
-    if (this.env.AI && (this.peers.size || (!line && (this.pending.get(kind) || 0) < Date.now()))) {
-      this.pending.set(kind, Date.now() + 120000)
-      this.ctx.waitUntil(this.enrich(b))
+    // Cached lines are already final at INSERT. Only cold misses need a later update.
+    if (this.env.AI && !line && (this.retryAfter.get(kind) || 0) <= Date.now()) {
+      const waiting = this.pending.get(kind)
+      if (waiting) waiting.push(b)
+      else {
+        this.pending.set(kind, [b])
+        this.ctx.waitUntil(this.enrich(kind))
+      }
     }
     return b
   }
@@ -173,17 +227,34 @@ export class MatchRoom extends DurableObject {
       )
     }
   }
-  async enrich(b) {
-    const line = await phrase(this.env.AI, b.kind)
-    if (!line) return
-    if (!this.templates.has(b.kind)) {
-      this.templates.set(b.kind, line)
-      this.sql.exec('INSERT OR REPLACE INTO phrases VALUES (?,?)', b.kind, line)
+  async enrich(kind) {
+    try {
+      const line = await phrase(this.env.AI, kind, this.retryAfter.has(kind))
+      if (!line) return
+      const updates = this.pending.get(kind).map((b, i) => ({
+        ...b, commentary: b.batter + ' · ' + line, source: i ? 'cached' : 'ai',
+      }))
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('INSERT OR REPLACE INTO phrases VALUES (?,?)', kind, line)
+        for (const b of updates) {
+          this.sql.exec('UPDATE deliveries SET delivery=? WHERE seq=?', JSON.stringify(b), b.seq)
+        }
+      })
+      this.templates.set(kind, line)
+      this.retryAfter.delete(kind)
+      for (const b of updates) {
+        const saved = this.feed.find((item) => item.seq === b.seq)
+        if (saved) Object.assign(saved, b)
+        this.broadcast({ type: 'commentary', seq: b.seq, commentary: b.commentary, source: b.source })
+      }
+    } catch (error) {
+      console.error('Could not save commentary', error.name)
+    } finally {
+      this.pending.delete(kind)
+      // A failed or invalid generation keeps the truthful event text. Bound retries
+      // to one per outcome per ten minutes, independent of the number of viewers.
+      if (!this.templates.has(kind)) this.retryAfter.set(kind, Date.now() + 600000)
     }
-    b.commentary = b.batter + ' · ' + line
-    b.source = 'ai'
-    this.sql.exec('UPDATE deliveries SET delivery=? WHERE seq=?', JSON.stringify(b), b.seq)
-    this.broadcast({ type: 'commentary', seq: b.seq, commentary: b.commentary })
   }
   predict(user, body) {
     const target = nextPick(this.match, this.last)
@@ -270,7 +341,9 @@ export class MatchRoom extends DurableObject {
     }
   }
   async fetch(request) {
-    const since = new URL(request.url).searchParams.get('since')
+    const url = new URL(request.url)
+    const since = url.searchParams.get('since')
+    if (url.pathname.endsWith('/balls')) return this.#streamHistory(Number(since))
     if (since !== null && Number(since) > this.seq)
       return new Response('Unknown cursor', { status: 409 })
     const [client, ws] = Object.values(new WebSocketPair())
@@ -289,13 +362,14 @@ export class MatchRoom extends DurableObject {
       if (closed) return
       try {
         if (cursor < this.seq) {
-          const batch = this.history(cursor, this.seq, 256)
+          const batch = this.#page(cursor, this.seq, 256)
           if (!batch.length) {
             ws.close(1011, 'History unavailable')
             return
           }
           for (const b of batch) {
-            ws.send(JSON.stringify(b))
+            if (b.seq !== cursor + 1) throw Error('Missing delivery')
+            ws.send(b.delivery)
             cursor = b.seq
           }
           if (cursor < this.seq) {

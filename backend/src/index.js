@@ -46,30 +46,9 @@ app.use('/api/matches/:id/*', async (c, next) => {
   if (c.req.param('id') !== 'demo') return c.json({ error: 'Unknown match' }, 404)
   await next()
 })
-app.get('/api/matches/:id/balls', async (c) => {
-  let at = cursor(c)
-  if (at < 0) return c.json({ error: 'Invalid cursor' }, 400)
-  const match = room(c)
-  const until = await match.latest()
-  // Bound each RPC while streaming the complete requested interval as one JSON object.
-  let first = true
-  const stream = new ReadableStream({
-    async pull(controller) {
-      const page = await match.history(at, until, 256)
-      if (!page.length && at < until) throw Error('Missing delivery')
-      if (page.length) at = page.at(-1).seq
-      const end = at >= until
-      const data = JSON.stringify(page).slice(1, -1)
-      controller.enqueue(
-        new TextEncoder().encode((first ? '{"balls":[' : ',') + data + (end ? ']}' : '')),
-      )
-      first = false
-      if (end) controller.close()
-    },
-  })
-  return new Response(stream, {
-    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
-  })
+app.get('/api/matches/:id/balls', (c) => {
+  if (cursor(c) < 0) return c.json({ error: 'Invalid cursor' }, 400)
+  return room(c).fetch(c.req.raw)
 })
 app.get('/ws', (c) => {
   if (c.req.query('matchId') !== 'demo' || cursor(c) < 0)
